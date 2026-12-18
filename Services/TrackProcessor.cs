@@ -104,7 +104,11 @@ public sealed class TrackProcessor
         var combinedPoints = BuildPointsWithContext(normalizedId, rawPoints, lastProcessedRawId, out var reprocessFromRawId);
         var protocol = DeviceRegistry.GetProtocol(normalizedId);
         var filteredPoints = TrackSpeedHelper.ApplyDerivedSpeed(
-            TrackOutlierFilter.RemoveOutliers(combinedPoints, _settings, protocol));
+            TrackOutlierFilter.RemoveOutliers(
+                combinedPoints,
+                _settings,
+                protocol,
+                applyJitterFilter: true));
         var removedOutliersCount = combinedPoints.Count - filteredPoints.Count;
 
         if (filteredPoints.Count == 0)
@@ -136,11 +140,14 @@ public sealed class TrackProcessor
             batchId,
             createdAtUtc);
 
-        if (result.TrackPoints.Count > 0)
+        var processedPoints = result.TrackPoints.ToList();
+        if (_settings.CollapseCreep)
+            processedPoints = TrackCreepHelper.CollapsePseudoMovingProcessedPoints(processedPoints, _settings);
+
+        if (processedPoints.Count > 0)
         {
-            var batchPoints = result.TrackPoints.ToList();
-            batchPoints.Add(CreateProcessingCheckpoint(normalizedId, rawPoints[^1], createdAtUtc));
-            _trackPointStore.InsertBatch(batchPoints);
+            processedPoints.Add(CreateProcessingCheckpoint(normalizedId, rawPoints[^1], createdAtUtc));
+            _trackPointStore.InsertBatch(processedPoints);
             _trackPointStore.MergeAdjacentStationary(normalizedId, _settings);
         }
 
@@ -150,9 +157,9 @@ public sealed class TrackProcessor
             rawPoints[^1].GpsTimeUtc,
             rawPoints.Count,
             removedOutliersCount,
-            result.StationarySegmentsCount,
-            result.MovingSegmentsCount,
-            result.TrackPoints.Count);
+            processedPoints.Count(p => p.PointType == TrackPointType.StationaryStart),
+            processedPoints.Count(p => p.PointType == TrackPointType.Moving),
+            Math.Max(0, processedPoints.Count - 1));
     }
 
     internal static IReadOnlyList<TelemetryPoint> BuildPointsWithContext(

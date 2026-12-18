@@ -103,24 +103,6 @@ public static class TrackSegmentProcessor
                 continue;
             }
 
-            var briefStopEnd = FindBriefStopEnd(points, index, settings);
-            if (briefStopEnd.HasValue)
-            {
-                if (index > 0)
-                    TryAddArrivalMovingPoint(output, points, index - 1, index, deviceId, batchId, createdAtUtc, settings);
-
-                output.AddRange(CreateStationaryPoints(
-                    deviceId,
-                    SliceRange(points, index, briefStopEnd.Value),
-                    settings,
-                    batchId,
-                    createdAtUtc,
-                    MovementFollowsAfter(points, briefStopEnd.Value, settings)));
-                stationarySegments++;
-                index = briefStopEnd.Value + 1;
-                continue;
-            }
-
             var nextStationaryStart = FindNextStationaryStart(points, index + 1, settings);
             var nextBriefStopStart = FindNextBriefStopStart(points, index + 1, settings);
             var nextBoundary = MinNullableIndex(nextStationaryStart, nextBriefStopStart);
@@ -611,32 +593,11 @@ public static class TrackSegmentProcessor
             return output;
 
         var index = startIndex;
-        while (index <= endIndex)
+        var movingSlice = SliceRange(points, startIndex, endIndex);
+        if (movingSlice.Count > 0)
         {
-            var briefStopEnd = FindBriefStopEnd(points, index, settings, endIndex);
-            if (briefStopEnd.HasValue)
-            {
-                output.AddRange(CreateStationaryPoints(
-                    deviceId,
-                    SliceRange(points, index, briefStopEnd.Value),
-                    settings,
-                    batchId,
-                    createdAtUtc,
-                    briefStopEnd.Value < endIndex || MovementFollowsAfter(points, briefStopEnd.Value, settings)));
-                index = briefStopEnd.Value + 1;
-                continue;
-            }
-
-            var nextBriefStopStart = FindNextBriefStopStart(points, index + 1, settings, endIndex);
-            var sliceEnd = nextBriefStopStart.HasValue ? nextBriefStopStart.Value - 1 : endIndex;
-            var movingSlice = SliceRange(points, index, sliceEnd);
-            if (movingSlice.Count > 0)
-            {
-                output.AddRange(CreateMovingPoints(deviceId, movingSlice, settings, batchId, createdAtUtc));
-                movingSegmentCount++;
-            }
-
-            index = sliceEnd + 1;
+            output.AddRange(CreateMovingPoints(deviceId, movingSlice, settings, batchId, createdAtUtc));
+            movingSegmentCount++;
         }
 
         return output;

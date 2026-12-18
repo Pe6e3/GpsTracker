@@ -25,4 +25,10 @@ public sealed class TrackProcessingSettings
     public double BriefStopMaxPeakSpeedKmh { get; set; } = 12;
     public double VehicleMaxSpeedKmh { get; set; } = 180;
     public double PhoneMaxSpeedKmh { get; set; } = 80;
+    public double JitterDistanceMeters { get; set; } = 45;
+    public int JitterWindowSeconds { get; set; } = 180;
+    public int JitterMinOscillations { get; set; } = 3;
+    public int StickyClusterMinSeconds { get; set; } = 300;
+    public double DisplayImpossibleSpeedKmh { get; set; } = 120;
+    public bool CollapseCreep { get; set; } = true;
 }

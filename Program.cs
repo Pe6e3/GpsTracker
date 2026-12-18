@@ -193,7 +193,7 @@ app.MapControllers();
 
 
 
-TrafficLogger.LogInfo($"GpsTcpProxy v{AppVersion.Version}");
+TrafficLogger.LogInfo($"GpsTracker v{AppVersion.Version}");
 
 TrafficLogger.LogInfo($"HTTP API: http://0.0.0.0:{settings.ApiPort}");
 

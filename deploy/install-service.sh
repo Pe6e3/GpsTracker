@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PUBLISH="$ROOT/publish"
-SERVICE="gpstcpproxy.service"
-SERVICE_USER="${SERVICE_USER:-$(whoami)}"
+SERVICE="gpstracker.service"
+SERVICE_USER="${SERVICE_USER:-pe6e3}"
 DOTNET_ROOT="${DOTNET_ROOT:-/usr/share/dotnet}"
 
 ensure_dotnet_ready() {

@@ -1,5 +1,5 @@
 [Unit]
-Description=GPS JT/T808 Server + HTTP API
+Description=GPS Tracker Server + HTTP API
 After=network-online.target
 Wants=network-online.target
 
@@ -17,7 +17,8 @@ Environment=ASPNETCORE_ENVIRONMENT=Production
 Environment=DOTNET_PRINT_TELEMETRY_MESSAGE=false
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=gpstcpproxy
+SyslogIdentifier=gpstracker
 
 [Install]
 WantedBy=multi-user.target
+Alias=gpstcpproxy.service

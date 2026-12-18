@@ -24,11 +24,21 @@ public sealed class TrackQueryService
         _maxTrackAccuracyMeters = mqttSettings.MaxTrackAccuracyMeters;
     }
 
-    public TrackResponse? GetTrack(string deviceId, string? from, string? to, bool raw = false)
+    public TrackResponse? GetTrack(
+        string deviceId,
+        string? from,
+        string? to,
+        bool raw = false,
+        string? algorithm = null)
     {
         var normalizedId = DeviceRegistry.NormalizeId(deviceId);
         if (string.IsNullOrEmpty(normalizedId))
             return null;
+
+        var profile = raw
+            ? TrackAlgorithmProfiles.Resolve(TrackAlgorithmProfiles.Raw)
+            : TrackAlgorithmProfiles.Resolve(algorithm);
+        var settings = profile.ResolveSettings(_trackProcessingSettings);
 
         var deviceName = DeviceRegistry.GetDisplayName(normalizedId);
         var (fromLocal, toLocal) = ResolveRange(from, to);
@@ -36,29 +46,11 @@ public sealed class TrackQueryService
         var toUtc = AppTime.LocalToUtc(toLocal);
         var protocol = DeviceRegistry.GetProtocol(normalizedId);
 
-        if (raw || !_trackProcessingSettings.Enabled)
-        {
-            var rawTrack = _telemetryStore.GetTrack(normalizedId, fromUtc, toUtc);
-            var filteredRaw = TrackOutlierFilter.FilterForRuntime(
-                rawTrack,
-                _trackProcessingSettings,
-                protocol);
+        if (profile.Id == TrackAlgorithmProfiles.Raw || !_trackProcessingSettings.Enabled)
+            return BuildRawTrackResponse(normalizedId, deviceName, fromUtc, toUtc, protocol, settings, profile);
 
-            var rawDisplay = FilterDisplayOutliers(
-                FilterDisplayPoints(filteredRaw.Select(MapRawPoint)),
-                _trackProcessingSettings);
-            rawDisplay = TrackSpeedHelper.ApplyDerivedSpeed(rawDisplay);
-            rawDisplay = IncludeUnknownGapAnchor(rawDisplay, normalizedId, fromUtc);
-            rawDisplay = UnknownGapHelper.ApplyUnknownGaps(rawDisplay);
-
-            return new TrackResponse
-            {
-                DeviceId = normalizedId,
-                DeviceName = deviceName,
-                Points = TrackSpeedHelper.ApplyDerivedSpeed(
-                    FilterToTimeRange(rawDisplay, fromUtc, toUtc, keepUnknownGapAnchors: true))
-            };
-        }
+        if (!profile.UsesProcessedCache)
+            return BuildOnDemandTrackResponse(normalizedId, deviceName, fromUtc, toUtc, protocol, settings, profile);
 
         var processedPoints = IncludePrecedingStationaryGroup(
             _trackPointStore.GetTrack(normalizedId, fromUtc, toUtc),
@@ -73,8 +65,9 @@ public sealed class TrackQueryService
             fromUtcMin: fromUtc);
         var filteredFreshRaw = TrackOutlierFilter.FilterForRuntime(
             freshRawPoints,
-            _trackProcessingSettings,
-            protocol);
+            settings,
+            protocol,
+            profile.ApplyJitterFilter);
 
         var freshInRange = filteredFreshRaw
             .Where(p => p.GpsTimeUtc >= fromUtc && p.GpsTimeUtc <= toUtc)
@@ -86,7 +79,9 @@ public sealed class TrackQueryService
             lastProcessedRawId,
             fromUtc,
             toUtc,
-            protocol);
+            protocol,
+            settings,
+            profile);
 
         var merged = MergeDisplayPoints(
             processedPoints.Select(MapProcessedPoint),
@@ -97,8 +92,11 @@ public sealed class TrackQueryService
             FilterDisplayPoints(merged),
             protocol,
             fromUtc,
-            toUtc);
-        var cleaned = FilterDisplayOutliers(filled, _trackProcessingSettings);
+            toUtc,
+            settings);
+        var cleaned = TrackDisplayFilter.FilterDisplayOutliers(filled, settings);
+        if (profile.CollapseCreep || settings.CollapseCreep)
+            cleaned = TrackCreepHelper.CollapsePseudoMovingDisplayPoints(cleaned, settings);
 
         var optimizedDisplay = FilterToTimeRange(
             UnifyStationaryCoordinates(cleaned),
@@ -111,205 +109,121 @@ public sealed class TrackQueryService
         var finalPoints = FilterToTimeRange(optimizedDisplay, fromUtc, toUtc, keepUnknownGapAnchors: true);
         finalPoints = EnrichGeofencesFromRawTrack(normalizedId, finalPoints, fromUtc, toUtc);
 
-        return new TrackResponse
-        {
-            DeviceId = normalizedId,
-            DeviceName = deviceName,
-            Points = TrackSpeedHelper.ApplyDerivedSpeed(finalPoints)
-        };
+        return CreateTrackResponse(
+            normalizedId,
+            deviceName,
+            TrackSpeedHelper.ApplyDerivedSpeed(finalPoints),
+            profile);
     }
 
-    private static TrackPointDto[] FilterDisplayOutliers(
-        TrackPointDto[] points,
-        TrackProcessingSettings settings)
-    {
-        if (points.Length < 3)
-            return points;
-
-        var keep = new bool[points.Length];
-        Array.Fill(keep, true);
-
-        for (var index = 1; index < points.Length - 1; index++)
-        {
-            if (!HasDisplayCoordinates(points[index - 1], points[index], points[index + 1]))
-                continue;
-
-            var distanceAb = DisplayDistanceMeters(points[index - 1], points[index]);
-            var distanceBc = DisplayDistanceMeters(points[index], points[index + 1]);
-            var distanceAc = DisplayDistanceMeters(points[index - 1], points[index + 1]);
-            var timeAb = DisplayTimeDeltaSeconds(points[index - 1], points[index]);
-            var timeBc = DisplayTimeDeltaSeconds(points[index], points[index + 1]);
-
-            if (distanceAb > settings.JumpDistanceMeters &&
-                distanceBc > settings.JumpDistanceMeters &&
-                distanceAc < settings.ReturnDistanceMeters &&
-                timeAb < settings.JumpTimeSeconds &&
-                timeBc < settings.JumpTimeSeconds)
-                keep[index] = false;
-        }
-
-        for (var index = 1; index < points.Length; index++)
-        {
-            if (!keep[index] || !HasDisplayCoordinates(points[index - 1], points[index]))
-                continue;
-
-            var distanceMeters = DisplayDistanceMeters(points[index - 1], points[index]);
-            var timeSeconds = DisplayTimeDeltaSeconds(points[index - 1], points[index]);
-            if (timeSeconds <= 0 || timeSeconds > settings.JumpTimeSeconds || distanceMeters <= settings.JumpDistanceMeters)
-                continue;
-
-            var speedKmh = distanceMeters / 1000d / (timeSeconds / 3600d);
-            if (speedKmh <= 120)
-                continue;
-
-            if (TryGetSpikeRecoveryLeg(points, index, settings, out var spikeIndex))
-            {
-                RemoveSpikeLandingCluster(points, spikeIndex, keep, settings);
-                continue;
-            }
-
-            for (var clusterIndex = index; clusterIndex < points.Length; clusterIndex++)
-            {
-                if (!keep[clusterIndex])
-                    break;
-
-                if (DisplayDistanceMeters(points[index], points[clusterIndex]) > settings.ReturnDistanceMeters)
-                    break;
-
-                keep[clusterIndex] = false;
-            }
-        }
-
-        return RemoveStickyFalseClusters(
-            points.Where((_, index) => keep[index]).ToArray(),
-            settings);
-    }
-
-    private static bool TryGetSpikeRecoveryLeg(
-        TrackPointDto[] points,
-        int index,
+    private TrackResponse BuildRawTrackResponse(
+        string normalizedId,
+        string deviceName,
+        DateTime fromUtc,
+        DateTime toUtc,
+        DeviceProtocol protocol,
         TrackProcessingSettings settings,
-        out int spikeIndex)
+        TrackAlgorithmProfiles.Profile profile)
     {
-        spikeIndex = -1;
+        var rawTrack = _telemetryStore.GetTrack(normalizedId, fromUtc, toUtc);
+        var filteredRaw = TrackOutlierFilter.FilterForRuntime(
+            rawTrack,
+            settings,
+            protocol,
+            applyJitterFilter: false);
 
-        if (index < 2)
-            return false;
+        var rawDisplay = TrackDisplayFilter.FilterDisplayOutliers(
+            FilterDisplayPoints(filteredRaw.Select(MapRawPoint)),
+            settings);
+        rawDisplay = TrackSpeedHelper.ApplyDerivedSpeed(rawDisplay);
+        rawDisplay = IncludeUnknownGapAnchor(rawDisplay, normalizedId, fromUtc);
+        rawDisplay = UnknownGapHelper.ApplyUnknownGaps(rawDisplay);
 
-        var anchorIndex = index - 2;
-        while (anchorIndex >= 0)
+        return CreateTrackResponse(
+            normalizedId,
+            deviceName,
+            TrackSpeedHelper.ApplyDerivedSpeed(
+                FilterToTimeRange(rawDisplay, fromUtc, toUtc, keepUnknownGapAnchors: true)),
+            profile);
+    }
+
+    private TrackResponse BuildOnDemandTrackResponse(
+        string normalizedId,
+        string deviceName,
+        DateTime fromUtc,
+        DateTime toUtc,
+        DeviceProtocol protocol,
+        TrackProcessingSettings settings,
+        TrackAlgorithmProfiles.Profile profile)
+    {
+        var rawTrack = _telemetryStore.GetTrack(normalizedId, fromUtc, toUtc, limit: MaxTrackPoints);
+        var filtered = TrackSpeedHelper.ApplyDerivedSpeed(
+            TrackOutlierFilter.FilterForRuntime(
+                rawTrack,
+                settings,
+                protocol,
+                profile.ApplyJitterFilter));
+
+        if (profile.ApplyMedianSmooth && profile.MedianWindow >= 3)
+            filtered = TrackMedianSmoother.SmoothMovingPoints(filtered, profile.MedianWindow);
+
+        var processed = TrackSegmentProcessor.Process(
+            normalizedId,
+            filtered,
+            settings,
+            batchId: $"ondemand-{profile.Id}",
+            createdAtUtc: DateTime.UtcNow);
+
+        var displayPoints = FilterDisplayPoints(processed.TrackPoints.Select(MapProcessedPoint));
+        displayPoints = TrackDisplayFilter.FilterDisplayOutliers(displayPoints, settings);
+
+        if (profile.CollapseCreep || settings.CollapseCreep)
+            displayPoints = TrackCreepHelper.CollapsePseudoMovingDisplayPoints(displayPoints, settings);
+
+        var optimizedDisplay = FilterToTimeRange(
+            UnifyStationaryCoordinates(displayPoints),
+            fromUtc,
+            toUtc);
+        optimizedDisplay = TrackSpeedHelper.ApplyDerivedSpeed(optimizedDisplay);
+        optimizedDisplay = IncludeUnknownGapAnchor(optimizedDisplay, normalizedId, fromUtc);
+        optimizedDisplay = UnknownGapHelper.ApplyUnknownGaps(optimizedDisplay);
+
+        var finalPoints = FilterToTimeRange(optimizedDisplay, fromUtc, toUtc, keepUnknownGapAnchors: true);
+        finalPoints = EnrichGeofencesFromRawTrack(normalizedId, finalPoints, fromUtc, toUtc);
+
+        return CreateTrackResponse(
+            normalizedId,
+            deviceName,
+            TrackSpeedHelper.ApplyDerivedSpeed(finalPoints),
+            profile);
+    }
+
+    private static TrackResponse CreateTrackResponse(
+        string deviceId,
+        string deviceName,
+        IReadOnlyList<TrackPointDto> points,
+        TrackAlgorithmProfiles.Profile profile) =>
+        new()
         {
-            var jumpToNext = DisplayDistanceMeters(points[anchorIndex], points[anchorIndex + 1]);
-            if (jumpToNext > settings.JumpDistanceMeters)
-                break;
-
-            anchorIndex--;
-        }
-
-        if (anchorIndex < 0)
-            return false;
-
-        spikeIndex = anchorIndex + 1;
-        var anchor = points[anchorIndex];
-        var spike = points[spikeIndex];
-        var current = points[index];
-        var distSpikeToAnchor = DisplayDistanceMeters(anchor, spike);
-        var distCurrentToAnchor = DisplayDistanceMeters(anchor, current);
-        var distCurrentToSpike = DisplayDistanceMeters(spike, current);
-
-        return distSpikeToAnchor > settings.JumpDistanceMeters
-            && distCurrentToSpike > settings.ReturnDistanceMeters
-            && distCurrentToAnchor < distSpikeToAnchor;
-    }
-
-    private static void RemoveSpikeLandingCluster(
-        TrackPointDto[] points,
-        int spikeIndex,
-        bool[] keep,
-        TrackProcessingSettings settings)
-    {
-        keep[spikeIndex] = false;
-
-        for (var clusterIndex = spikeIndex + 1; clusterIndex < points.Length; clusterIndex++)
-        {
-            if (!keep[clusterIndex])
-                continue;
-
-            if (DisplayDistanceMeters(points[spikeIndex], points[clusterIndex]) > settings.ReturnDistanceMeters)
-                break;
-
-            keep[clusterIndex] = false;
-        }
-    }
-
-    private static TrackPointDto[] RemoveStickyFalseClusters(
-        TrackPointDto[] points,
-        TrackProcessingSettings settings)
-    {
-        if (points.Length < 3)
-            return points;
-
-        var keep = Enumerable.Repeat(true, points.Length).ToArray();
-        var index = 0;
-
-        while (index < points.Length)
-        {
-            var clusterEnd = index;
-            while (clusterEnd + 1 < points.Length &&
-                   HasDisplayCoordinates(points[index], points[clusterEnd + 1]) &&
-                   DisplayDistanceMeters(points[index], points[clusterEnd + 1]) <= settings.ReturnDistanceMeters)
-                clusterEnd++;
-
-            if (clusterEnd > index && index > 0 && clusterEnd < points.Length - 1)
-            {
-                var clusterDurationSec = DisplayTimeDeltaSeconds(points[index], points[clusterEnd]);
-                var offsetFromPrev = DisplayDistanceMeters(points[index - 1], points[index]);
-                var continuesFromPreviousRoute = DisplayDistanceMeters(
-                    points[clusterEnd + 1],
-                    points[index - 1]) <= settings.ReturnDistanceMeters;
-
-                if (clusterDurationSec >= 300 &&
-                    offsetFromPrev > settings.JumpDistanceMeters &&
-                    DisplayDistanceMeters(points[clusterEnd], points[clusterEnd + 1]) > settings.ReturnDistanceMeters &&
-                    continuesFromPreviousRoute)
-                {
-                    for (var clusterIndex = index; clusterIndex <= clusterEnd; clusterIndex++)
-                        keep[clusterIndex] = false;
-                }
-            }
-
-            index = clusterEnd + 1;
-        }
-
-        return points.Where((_, clusterIndex) => keep[clusterIndex]).ToArray();
-    }
-
-    private static bool HasDisplayCoordinates(params TrackPointDto[] points) =>
-        points.All(point => point.Lat.HasValue && point.Lon.HasValue);
-
-    private static double DisplayDistanceMeters(TrackPointDto from, TrackPointDto to) =>
-        GeoDistance.HaversineMeters(from.Lat!.Value, from.Lon!.Value, to.Lat!.Value, to.Lon!.Value);
-
-    private static double DisplayTimeDeltaSeconds(TrackPointDto from, TrackPointDto to)
-    {
-        if (!TryParseDisplayTimeUtc(from.TimeUtc, out var fromUtc) ||
-            !TryParseDisplayTimeUtc(to.TimeUtc, out var toUtc))
-            return double.MaxValue;
-
-        return Math.Max(0, (toUtc - fromUtc).TotalSeconds);
-    }
+            DeviceId = deviceId,
+            DeviceName = deviceName,
+            Points = points,
+            Algorithm = profile.Id,
+            AlgorithmLabel = profile.Label
+        };
 
     private TrackPointDto[] FillOptimizedGaps(
         string deviceId,
         TrackPointDto[] points,
         DeviceProtocol protocol,
         DateTime fromUtc,
-        DateTime toUtc)
+        DateTime toUtc,
+        TrackProcessingSettings settings)
     {
         if (points.Length < 2)
             return FilterToTimeRange(points, fromUtc, toUtc);
 
-        var gapMinutes = Math.Max(_trackProcessingSettings.StationaryMinDurationMinutes, 15);
+        var gapMinutes = Math.Max(settings.StationaryMinDurationMinutes, 15);
         var result = new List<TrackPointDto>();
 
         for (var index = 0; index < points.Length; index++)
@@ -330,7 +244,7 @@ public sealed class TrackQueryService
             if (!TryParseDisplayTimeUtc(next.TimeUtc, out var nextUtc) || nextUtc < fromUtc)
                 continue;
 
-            foreach (var fillPoint in BuildGapFillPoints(deviceId, current, next, protocol, fromUtc, toUtc))
+            foreach (var fillPoint in BuildGapFillPoints(deviceId, current, next, protocol, fromUtc, toUtc, settings))
             {
                 if (result.Count > 0 && IsSameDisplayPoint(result[^1], fillPoint))
                     continue;
@@ -348,7 +262,8 @@ public sealed class TrackQueryService
         TrackPointDto gapEnd,
         DeviceProtocol protocol,
         DateTime fromUtc,
-        DateTime toUtc)
+        DateTime toUtc,
+        TrackProcessingSettings settings)
     {
         if (!TryGetGapUtcRange(gapStart, gapEnd, out var startUtc, out var endUtc))
             return Array.Empty<TrackPointDto>();
@@ -358,19 +273,19 @@ public sealed class TrackQueryService
             startUtc.AddSeconds(1),
             endUtc.AddSeconds(-1));
 
-        if (rawPoints.Count < _trackProcessingSettings.StationaryMinPoints)
+        if (rawPoints.Count < settings.StationaryMinPoints)
             return Array.Empty<TrackPointDto>();
 
         var filteredRaw = TrackSpeedHelper.ApplyDerivedSpeed(
             TrackOutlierFilter.FilterForRuntime(
                 rawPoints,
-                _trackProcessingSettings,
+                settings,
                 protocol));
 
-        if (filteredRaw.Count < _trackProcessingSettings.StationaryMinPoints)
+        if (filteredRaw.Count < settings.StationaryMinPoints)
             return Array.Empty<TrackPointDto>();
 
-        var parkingStartIndex = FindParkingStartIndex(filteredRaw, _trackProcessingSettings);
+        var parkingStartIndex = FindParkingStartIndex(filteredRaw, settings);
         if (parkingStartIndex >= 0)
         {
             var fillPoints = new List<TrackPointDto>();
@@ -380,7 +295,7 @@ public sealed class TrackQueryService
                 var approach = TrackSegmentProcessor.Process(
                     deviceId,
                     filteredRaw.Take(parkingStartIndex).ToArray(),
-                    _trackProcessingSettings,
+                    settings,
                     batchId: "gap-fill",
                     createdAtUtc: DateTime.UtcNow);
 
@@ -393,7 +308,7 @@ public sealed class TrackQueryService
             var parking = TrackSegmentProcessor.Process(
                 deviceId,
                 filteredRaw.Skip(parkingStartIndex).ToArray(),
-                _trackProcessingSettings,
+                settings,
                 batchId: "gap-fill",
                 createdAtUtc: DateTime.UtcNow);
 
@@ -409,7 +324,7 @@ public sealed class TrackQueryService
         var processed = TrackSegmentProcessor.Process(
             deviceId,
             filteredRaw,
-            _trackProcessingSettings,
+            settings,
             batchId: "gap-fill",
             createdAtUtc: DateTime.UtcNow);
 
@@ -801,7 +716,9 @@ public sealed class TrackQueryService
         long? lastProcessedRawId,
         DateTime fromUtc,
         DateTime toUtc,
-        DeviceProtocol protocol)
+        DeviceProtocol protocol,
+        TrackProcessingSettings settings,
+        TrackAlgorithmProfiles.Profile profile)
     {
         if (freshInRange.Count == 0)
             return Array.Empty<ProcessedTrackPoint>();
@@ -811,22 +728,33 @@ public sealed class TrackQueryService
             normalizedId,
             freshInRange,
             lastProcessedRawId,
-            _trackProcessingSettings,
+            settings,
             out _);
 
         var filtered = TrackSpeedHelper.ApplyDerivedSpeed(
-            TrackOutlierFilter.FilterForRuntime(combined, _trackProcessingSettings, protocol));
+            TrackOutlierFilter.FilterForRuntime(
+                combined,
+                settings,
+                protocol,
+                profile.ApplyJitterFilter));
         if (filtered.Count == 0)
             return Array.Empty<ProcessedTrackPoint>();
+
+        if (profile.ApplyMedianSmooth && profile.MedianWindow >= 3)
+            filtered = TrackMedianSmoother.SmoothMovingPoints(filtered, profile.MedianWindow);
 
         var result = TrackSegmentProcessor.Process(
             normalizedId,
             filtered,
-            _trackProcessingSettings,
+            settings,
             "runtime",
             DateTime.UtcNow);
 
-        return result.TrackPoints
+        var trackPoints = result.TrackPoints.ToList();
+        if (profile.CollapseCreep || settings.CollapseCreep)
+            trackPoints = TrackCreepHelper.CollapsePseudoMovingProcessedPoints(trackPoints, settings);
+
+        return trackPoints
             .Where(p => p.TimestampUtc >= fromUtc && p.TimestampUtc <= toUtc)
             .ToArray();
     }
